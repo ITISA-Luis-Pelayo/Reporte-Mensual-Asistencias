@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Reporte Mensual de Asistencias</title>
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/@stlite/browser@0.80.5/build/stlite.css"
+    />
+    <style>
+      .stAppDeployButton,
+      [data-testid="stAppDeployButton"],
+      .stDeployButton {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@0.80.5/build/stlite.js";
+
+      mount(
+        {
+          requirements: ["pandas", "openpyxl"],
+          entrypoint: "app.py",
+          files: {
+            "app.py": { url: "./app.py" },
+            ".streamlit/config.toml": '[client]\ntoolbarMode = "minimal"\n',
+          },
+        },
+        document.getElementById("root"),
+      );
+    </script>
+  </body>
+</html>
