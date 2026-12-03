@@ -9,10 +9,33 @@
       href="https://cdn.jsdelivr.net/npm/@stlite/browser@0.80.5/build/stlite.css"
     />
     <style>
+      body {
+        background-color: #ffffff;
+        color: #1f2428;
+      }
+
       .stAppDeployButton,
       [data-testid="stAppDeployButton"],
       .stDeployButton {
         display: none !important;
+      }
+
+      h1 {
+        color: #004a6e !important;
+      }
+
+      [data-testid="stFileUploaderDropzone"] {
+        border: 1.5px dashed #0073a8 !important;
+      }
+
+      button[kind="primary"]:hover {
+        background-color: #004a6e !important;
+        border-color: #004a6e !important;
+      }
+
+      button[kind="secondary"]:hover {
+        border-color: #0073a8 !important;
+        color: #0073a8 !important;
       }
     </style>
   </head>
@@ -27,7 +50,18 @@
           entrypoint: "app.py",
           files: {
             "app.py": { url: "./app.py" },
-            ".streamlit/config.toml": '[client]\ntoolbarMode = "minimal"\n',
+            ".streamlit/config.toml": `
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#0073A8"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F2F7FA"
+textColor = "#1F2428"
+font = "sans serif"
+`.trim(),
           },
         },
         document.getElementById("root"),
