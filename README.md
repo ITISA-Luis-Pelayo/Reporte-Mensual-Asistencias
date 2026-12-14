@@ -9,11 +9,11 @@ Todo el procesamiento ocurre directamente en el navegador del usuario mediante *
 Esta herramienta está diseñada **específicamente** para el siguiente reporte exportado desde Hik-Connect:
 
 * **Plataforma:** Hik-Connect
-* **Tipo de informe:** `Grabación de asistencia / Tarjeta de registro de tiempo`
+* **Tipo de informe:** `Grabación de asistencia / Transacción`
 * **Periodo:** Formato mensual
 * **Archivo:** `.csv`
 
-El script detecta automáticamente la fila de encabezados y requiere que el archivo contenga las columnas `ID`, `Nombre`, `Apellido`, `Departamento`, `Fecha` y `Registros`.
+El script detecta automáticamente la fila de encabezados y requiere que el archivo contenga las columnas `ID`, `Nombre`, `Apellido`, `Departamento`, `Fecha`, `Tiempo` y `Ubicación`.
 
 ## Cómo usarlo
 
