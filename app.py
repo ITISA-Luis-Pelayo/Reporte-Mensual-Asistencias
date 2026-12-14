@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import io
 import re
 from datetime import date
@@ -42,11 +43,19 @@ MESES_ES = {
     12: "Diciembre",
 }
 
+PATRON_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PATRON_HORA = re.compile(r"^(\d{1,2}):(\d{2})(?::\d{2})?$")
+
 
 def limpiar_texto(valor) -> str:
     if pd.isna(valor):
         return ""
     return re.sub(r"\s+", " ", str(valor)).strip()
+
+
+def tiene_ubicacion_valida(valor) -> bool:
+    texto = limpiar_texto(valor)
+    return bool(texto) and texto not in {"--", "-"}
 
 
 def decodificar_csv(contenido_bytes: bytes) -> str:
@@ -57,31 +66,86 @@ def decodificar_csv(contenido_bytes: bytes) -> str:
         return contenido_bytes.decode("latin-1")
 
 
-def encontrar_fila_encabezado(texto_csv: str) -> int:
-    """Detecta automáticamente la línea donde comienzan los encabezados del CSV."""
-    for idx, linea in enumerate(texto_csv.splitlines()):
+def encontrar_fila_encabezado(lineas: list[str]) -> int:
+    """Detecta automáticamente la línea de encabezados del formato 'Transacción'."""
+    for idx, linea in enumerate(lineas):
         if (
             "Nombre" in linea
             and "Apellido" in linea
             and "Fecha" in linea
-            and "Registros" in linea
+            and "Tiempo" in linea
         ):
             return idx
-    raise ValueError("No se encontró la fila de encabezados en el archivo CSV.")
+    raise ValueError(
+        "No se encontró la fila de encabezados del formato 'Transacción' en el archivo CSV."
+    )
 
 
-def parsear_registros(valor: str) -> list[str]:
-    """Extrae y ordena cronológicamente las horas HH:MM separadas por ';'."""
+def normalizar_hora(valor: str) -> str | None:
+    """Normaliza una hora (HH:MM o HH:MM:SS) al formato HH:MM."""
     texto = limpiar_texto(valor)
     if not texto or texto in {"--", "-"}:
-        return []
-    horas = []
-    for token in texto.split(";"):
-        match = re.search(r"(\d{2}:\d{2})", token.strip())
-        if match:
-            horas.append(match.group(1))
-    horas.sort()
-    return horas
+        return None
+    match = PATRON_HORA.match(texto)
+    if not match:
+        match = re.search(r"(\d{1,2}):(\d{2})", texto)
+    if not match:
+        return None
+    return f"{int(match.group(1)):02d}:{int(match.group(2)):02d}"
+
+
+def leer_csv_transacciones(texto_csv: str) -> pd.DataFrame:
+    """
+    Lee el CSV de transacciones tolerando comas y saltos de línea sin comillas
+    en la columna de observaciones.
+    """
+    lineas = texto_csv.splitlines()
+    header_idx = encontrar_fila_encabezado(lineas)
+    linea_encabezado = lineas[header_idx]
+    delimitador = ";" if ";" in linea_encabezado and "," not in linea_encabezado else ","
+
+    headers = [
+        c.strip() for c in next(csv.reader([linea_encabezado], delimiter=delimitador))
+    ]
+    columnas_requeridas = {"ID", "Nombre", "Apellido", "Departamento", "Fecha", "Tiempo"}
+    faltantes = columnas_requeridas - set(headers)
+    if faltantes:
+        raise ValueError(
+            f"Faltan columnas obligatorias en el CSV: {', '.join(sorted(faltantes))}"
+        )
+
+    num_cols = len(headers)
+    idx_fecha = headers.index("Fecha")
+    idx_tiempo = headers.index("Tiempo")
+    min_cols = max(idx_fecha, idx_tiempo) + 1
+
+    registros: list[list[str]] = []
+    for raw in lineas[header_idx + 1 :]:
+        if not raw.strip():
+            continue
+        fila = next(csv.reader([raw], delimiter=delimitador))
+        es_fila_valida = (
+            len(fila) >= min_cols
+            and PATRON_FECHA.match(fila[idx_fecha].strip()) is not None
+            and PATRON_HORA.match(fila[idx_tiempo].strip()) is not None
+        )
+        if es_fila_valida:
+            if len(fila) > num_cols:
+                fila = fila[: num_cols - 1] + [
+                    delimitador.join(fila[num_cols - 1 :])
+                ]
+            elif len(fila) < num_cols:
+                fila = fila + [""] * (num_cols - len(fila))
+            registros.append(fila)
+        elif registros:
+            registros[-1][-1] = f"{registros[-1][-1]} {raw.strip()}".strip()
+
+    if not registros:
+        raise ValueError(
+            "El archivo CSV no contiene registros válidos debajo de los encabezados."
+        )
+
+    return pd.DataFrame(registros, columns=headers)
 
 
 def hora_a_minutos(hora_str: str) -> int:
@@ -111,6 +175,7 @@ def calcular_titulo_anio_mes(fechas: pd.Series) -> str:
 
 def exportar_excel_bytes(
     df: pd.DataFrame,
+    ubicaciones_celdas: dict[tuple[int, str], bool],
     titulo_periodo: str,
     subtitulo_rango: str,
 ) -> bytes:
@@ -143,6 +208,10 @@ def exportar_excel_bytes(
         left=borde_suave, right=borde_suave, top=borde_suave, bottom=borde_suave
     )
 
+    # Diferenciación sutil por color de fuente (sin rellenar el fondo de la celda)
+    font_con_ubicacion = Font(color="1F4E78", bold=True)
+    font_sin_ubicacion = Font(color="5B9BD5")
+
     headers = list(df.columns)
     for col_idx, col_name in enumerate(headers, start=1):
         cell = ws.cell(row=3, column=col_idx, value=col_name)
@@ -156,12 +225,17 @@ def exportar_excel_bytes(
     for row_pos, row in enumerate(df.itertuples(index=False)):
         excel_row = row_pos + 4
         for col_idx, val in enumerate(row, start=1):
+            col_name = headers[col_idx - 1]
             cell = ws.cell(row=excel_row, column=col_idx, value=val)
             cell.border = border
             if col_idx in (1, 2):  # Departamento y Nombre
                 cell.alignment = Alignment(horizontal="left", vertical="center")
             else:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
+
+            tiene_ub = ubicaciones_celdas.get((row_pos, col_name))
+            if tiene_ub is not None:
+                cell.font = font_con_ubicacion if tiene_ub else font_sin_ubicacion
 
     # Ajuste de ancho a la celda más larga (+3 para el icono del filtro)
     for col_idx, col_name in enumerate(headers, start=1):
@@ -180,20 +254,7 @@ def exportar_excel_bytes(
 @st.cache_data(show_spinner=False)
 def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]:
     texto_csv = decodificar_csv(contenido_bytes)
-    skiprows = encontrar_fila_encabezado(texto_csv)
-
-    df = pd.read_csv(io.StringIO(texto_csv), skiprows=skiprows, dtype=str)
-    df.columns = [c.strip() for c in df.columns]
-
-    columnas_requeridas = {"ID", "Nombre", "Apellido", "Departamento", "Fecha", "Registros"}
-    faltantes = columnas_requeridas - set(df.columns)
-    if faltantes:
-        raise ValueError(
-            f"Faltan columnas obligatorias en el CSV: {', '.join(sorted(faltantes))}"
-        )
-
-    if df.empty:
-        raise ValueError("El archivo CSV no contiene registros debajo de los encabezados.")
+    df = leer_csv_transacciones(texto_csv)
 
     df["FechaDT"] = pd.to_datetime(
         df["Fecha"].str.strip(), format="%Y-%m-%d", errors="coerce"
@@ -206,23 +267,36 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
         df["Nombre"].map(limpiar_texto) + " " + df["Apellido"].map(limpiar_texto)
     ).str.strip()
     df["Departamento"] = df["Departamento"].map(limpiar_texto)
-    df["ListaRegistros"] = df["Registros"].map(parsear_registros)
+    df["Hora"] = df["Tiempo"].map(normalizar_hora)
+    if "Ubicación" in df.columns:
+        df["TieneUbicacion"] = df["Ubicación"].map(tiene_ubicacion_valida)
+    else:
+        df["TieneUbicacion"] = False
+
+    def consolidar_registros(grupo: pd.DataFrame) -> list[tuple[str, bool]]:
+        por_hora: dict[str, bool] = {}
+        for hora, tiene_ub in zip(grupo["Hora"], grupo["TieneUbicacion"]):
+            if hora is not None:
+                por_hora[hora] = por_hora.get(hora, False) or bool(tiene_ub)
+        return sorted(por_hora.items(), key=lambda x: x[0])
+
+    agrupado_rows = []
+    for (emp_id, fecha_dt), grupo in df.groupby(["ID", "FechaDT"], sort=False):
+        agrupado_rows.append(
+            {
+                "ID": emp_id,
+                "FechaDT": fecha_dt,
+                "Nombre": grupo["NombreCompleto"].iloc[0],
+                "Departamento": grupo["Departamento"].iloc[0],
+                "ListaRegistros": consolidar_registros(grupo),
+            }
+        )
 
     agrupado = (
-        df.groupby(["ID", "FechaDT"], sort=False)
-        .agg(
-            Nombre=("NombreCompleto", "first"),
-            Departamento=("Departamento", "first"),
-            ListaRegistros=(
-                "ListaRegistros",
-                lambda listas: sorted(h for sub in listas for h in sub),
-            ),
-        )
-        .reset_index()
+        pd.DataFrame(agrupado_rows)
+        .sort_values(by=["Departamento", "Nombre", "FechaDT"])
+        .reset_index(drop=True)
     )
-    agrupado = agrupado.sort_values(
-        by=["Departamento", "Nombre", "FechaDT"]
-    ).reset_index(drop=True)
 
     max_registros = (
         int(agrupado["ListaRegistros"].map(len).max()) if not agrupado.empty else 0
@@ -230,17 +304,19 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
     num_adicionales = max(1, max_registros - 4)
 
     filas = []
-    for _, row in agrupado.iterrows():
-        regs = row["ListaRegistros"]
+    ubicaciones_celdas: dict[tuple[int, str], bool] = {}
+
+    for row_pos, (_, row) in enumerate(agrupado.iterrows()):
+        regs: list[tuple[str, bool]] = row["ListaRegistros"]
         n = len(regs)
         dt = row["FechaDT"]
         dia_str = f"{DIAS_SEMANA[dt.dayofweek]} {dt.day:02d}"
 
-        entrada = ""
-        inicio_comida = ""
-        fin_comida = ""
-        salida = ""
-        adicionales: list[str] = []
+        entrada: tuple[str, bool] | None = None
+        inicio_comida: tuple[str, bool] | None = None
+        fin_comida: tuple[str, bool] | None = None
+        salida: tuple[str, bool] | None = None
+        adicionales: list[tuple[str, bool]] = []
         horas_laboradas = "Inválido"
 
         if n == 1:
@@ -248,7 +324,7 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
         elif n == 2:
             entrada, salida = regs[0], regs[1]
         elif n == 3:
-            diferencia_2_3 = hora_a_minutos(regs[2]) - hora_a_minutos(regs[1])
+            diferencia_2_3 = hora_a_minutos(regs[2][0]) - hora_a_minutos(regs[1][0])
             if diferencia_2_3 >= 120:
                 entrada, inicio_comida, salida = regs[0], regs[1], regs[2]
             else:
@@ -260,8 +336,10 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
                 regs[2],
                 regs[3],
             )
-            total_jornada = hora_a_minutos(salida) - hora_a_minutos(entrada)
-            tiempo_comida = hora_a_minutos(fin_comida) - hora_a_minutos(inicio_comida)
+            total_jornada = hora_a_minutos(salida[0]) - hora_a_minutos(entrada[0])
+            tiempo_comida = hora_a_minutos(fin_comida[0]) - hora_a_minutos(
+                inicio_comida[0]
+            )
             neto = total_jornada - tiempo_comida
             horas_laboradas = minutos_a_hhmm(neto) if neto >= 0 else "Inválido"
         elif n > 4:
@@ -278,15 +356,30 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
             "Nombre": row["Nombre"],
             "Día": dia_str,
             "Horas Laboradas (estimado)": horas_laboradas,
-            "Entrada": entrada,
-            "Inicio Comida": inicio_comida,
-            "Fin Comida": fin_comida,
-            "Salida": salida,
+            "Entrada": entrada[0] if entrada else "",
+            "Inicio Comida": inicio_comida[0] if inicio_comida else "",
+            "Fin Comida": fin_comida[0] if fin_comida else "",
+            "Salida": salida[0] if salida else "",
         }
 
+        for col_name, registro in (
+            ("Entrada", entrada),
+            ("Inicio Comida", inicio_comida),
+            ("Fin Comida", fin_comida),
+            ("Salida", salida),
+        ):
+            if registro is not None:
+                ubicaciones_celdas[(row_pos, col_name)] = registro[1]
+
         for idx_add in range(num_adicionales):
-            col_add = "Adicionales" if num_adicionales == 1 else f"Adicional {idx_add + 1}"
-            fila[col_add] = adicionales[idx_add] if idx_add < len(adicionales) else ""
+            col_add = (
+                "Adicionales" if num_adicionales == 1 else f"Adicional {idx_add + 1}"
+            )
+            if idx_add < len(adicionales):
+                fila[col_add] = adicionales[idx_add][0]
+                ubicaciones_celdas[(row_pos, col_add)] = adicionales[idx_add][1]
+            else:
+                fila[col_add] = ""
 
         filas.append(fila)
 
@@ -299,14 +392,16 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
         f"hasta el {formatear_fecha_larga(fecha_max)}"
     )
 
-    excel_bytes = exportar_excel_bytes(reporte, titulo_periodo, subtitulo_rango)
+    excel_bytes = exportar_excel_bytes(
+        reporte, ubicaciones_celdas, titulo_periodo, subtitulo_rango
+    )
     return reporte, excel_bytes, titulo_periodo, subtitulo_rango
 
 
 # --- Interfaz de usuario ---
 st.title("Reporte Mensual de Asistencias")
 st.caption(
-    "Arrastra el archivo CSV exportado de Hik-Connect. "
+    "Arrastra el archivo CSV de Transacción exportado de Hik-Connect. "
     "Todo se procesa localmente en tu navegador; los datos no se envían a ningún servidor."
 )
 
@@ -325,6 +420,10 @@ if archivo is not None:
         nombre_base = f"Reporte Asistencias - {titulo_periodo}"
 
         st.success(f"**{titulo_periodo}** — {subtitulo_rango} ({len(reporte)} registros)")
+        st.caption(
+            "En el Excel, las horas en **azul oscuro** indican registro con ubicación "
+            "y en **azul claro** indican registro sin ubicación."
+        )
 
         col1, col2 = st.columns([2, 1])
         with col1:
@@ -335,6 +434,7 @@ if archivo is not None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True,
+                key="btn_excel",
             )
         with col2:
             csv_bytes = reporte.to_csv(index=False).encode("utf-8-sig")
@@ -344,6 +444,7 @@ if archivo is not None:
                 file_name=f"{nombre_base}.csv",
                 mime="text/csv",
                 use_container_width=True,
+                key="btn_csv",
             )
 
     except Exception as e:
