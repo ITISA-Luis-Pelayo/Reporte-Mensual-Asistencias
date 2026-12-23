@@ -323,6 +323,10 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
             entrada = regs[0]
         elif n == 2:
             entrada, salida = regs[0], regs[1]
+            total_jornada = hora_a_minutos(salida[0]) - hora_a_minutos(entrada[0])
+            horas_laboradas = (
+                minutos_a_hhmm(total_jornada) if total_jornada >= 0 else "Inválido"
+            )
         elif n == 3:
             diferencia_2_3 = hora_a_minutos(regs[2][0]) - hora_a_minutos(regs[1][0])
             if diferencia_2_3 >= 120:
