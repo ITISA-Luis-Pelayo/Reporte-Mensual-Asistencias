@@ -46,6 +46,14 @@ MESES_ES = {
 PATRON_FECHA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 PATRON_HORA = re.compile(r"^(\d{1,2}):(\d{2})(?::\d{2})?$")
 
+# Rangos horarios para identificar la jornada habitual cuando hay más de 4 registros
+RANGOS_JORNADA = (
+    (7 * 60 + 30, 10 * 60 + 0),   # Entrada: 07:30 a 10:00
+    (10 * 60 + 1, 14 * 60 + 30),  # Inicio Comida: 10:01 a 14:30
+    (14 * 60 + 31, 16 * 60 + 30), # Fin Comida: 14:31 a 16:30
+    (16 * 60 + 31, 19 * 60 + 0),  # Salida: 16:31 a 19:00
+)
+
 
 def limpiar_texto(valor) -> str:
     if pd.isna(valor):
@@ -156,6 +164,67 @@ def hora_a_minutos(hora_str: str) -> int:
 def minutos_a_hhmm(minutos: int) -> str:
     hh, mm = divmod(minutos, 60)
     return f"{hh:02d}:{mm:02d}"
+
+
+def formatear_registro(registro: tuple[str, bool, int] | None) -> str:
+    if registro is None:
+        return ""
+    hora, _, dia_offset = registro
+    return f"{hora} (+{dia_offset}d)" if dia_offset > 0 else hora
+
+
+def distancia_a_rango(minutos: int, rango: tuple[int, int]) -> int:
+    inicio, fin = rango
+    if minutos < inicio:
+        return inicio - minutos
+    if minutos > fin:
+        return minutos - fin
+    return 0
+
+
+def encontrar_inicio_jornada(regs: list[tuple[str, bool, int]]) -> int:
+    """
+    Cuando hay más de 4 registros en un día, identifica el índice donde inicia
+    el bloque de 4 registros habituales (Entrada, Inicio Comida, Fin Comida, Salida)
+    según RANGOS_JORNADA.
+    """
+    mejor_idx = 0
+    mejor_puntaje: tuple[int, int, int] | None = None
+
+    for i in range(len(regs) - 3):
+        ventana = regs[i : i + 4]
+        coincidencias = 0
+        distancia_total = 0
+        for reg, rango in zip(ventana, RANGOS_JORNADA):
+            dist = distancia_a_rango(hora_a_minutos(reg[0]), rango)
+            if dist == 0:
+                coincidencias += 1
+            distancia_total += dist
+        puntaje = (-coincidencias, distancia_total, i)
+        if mejor_puntaje is None or puntaje < mejor_puntaje:
+            mejor_puntaje = puntaje
+            mejor_idx = i
+
+    return mejor_idx
+
+
+def sumar_pares_adicionales(registros: list[tuple[str, bool, int]]) -> int | None:
+    """
+    Suma la duración en minutos de cada par consecutivo de registros adicionales,
+    considerando el desplazamiento en días (dia_offset * 1440).
+    Devuelve None si la cantidad es impar o si algún par resulta negativo.
+    """
+    if len(registros) % 2 != 0:
+        return None
+    total = 0
+    for i in range(0, len(registros), 2):
+        inicio = hora_a_minutos(registros[i][0]) + registros[i][2] * 1440
+        fin = hora_a_minutos(registros[i + 1][0]) + registros[i + 1][2] * 1440
+        diff = fin - inicio
+        if diff < 0:
+            return None
+        total += diff
+    return total
 
 
 def formatear_fecha_larga(d: date) -> str:
@@ -273,12 +342,12 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
     else:
         df["TieneUbicacion"] = False
 
-    def consolidar_registros(grupo: pd.DataFrame) -> list[tuple[str, bool]]:
+    def consolidar_registros(grupo: pd.DataFrame) -> list[tuple[str, bool, int]]:
         por_hora: dict[str, bool] = {}
         for hora, tiene_ub in zip(grupo["Hora"], grupo["TieneUbicacion"]):
             if hora is not None:
                 por_hora[hora] = por_hora.get(hora, False) or bool(tiene_ub)
-        return sorted(por_hora.items(), key=lambda x: x[0])
+        return [(hora, tiene_ub, 0) for hora, tiene_ub in sorted(por_hora.items(), key=lambda x: x[0])]
 
     agrupado_rows = []
     for (emp_id, fecha_dt), grupo in df.groupby(["ID", "FechaDT"], sort=False):
@@ -289,34 +358,67 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
                 "Nombre": grupo["NombreCompleto"].iloc[0],
                 "Departamento": grupo["Departamento"].iloc[0],
                 "ListaRegistros": consolidar_registros(grupo),
+                "RegistrosDiaSiguiente": [],
             }
         )
 
-    agrupado = (
-        pd.DataFrame(agrupado_rows)
-        .sort_values(by=["Departamento", "Nombre", "FechaDT"])
-        .reset_index(drop=True)
-    )
+    # Reasigna salidas de madrugadas al día anterior cuando quedó un registro adicional impar
+    agrupado_rows.sort(key=lambda r: (r["ID"], r["FechaDT"]))
+    for idx in range(1, len(agrupado_rows)):
+        prev_row = agrupado_rows[idx - 1]
+        curr_row = agrupado_rows[idx]
 
-    max_registros = (
-        int(agrupado["ListaRegistros"].map(len).max()) if not agrupado.empty else 0
-    )
-    num_adicionales = max(1, max_registros - 4)
+        if prev_row["ID"] != curr_row["ID"]:
+            continue
+        if (curr_row["FechaDT"] - prev_row["FechaDT"]).days != 1:
+            continue
 
-    filas = []
-    ubicaciones_celdas: dict[tuple[int, str], bool] = {}
+        prev_regs: list[tuple[str, bool, int]] = prev_row["ListaRegistros"]
+        prev_regs_sig: list[tuple[str, bool, int]] = prev_row["RegistrosDiaSiguiente"]
+        curr_regs: list[tuple[str, bool, int]] = curr_row["ListaRegistros"]
 
-    for row_pos, (_, row) in enumerate(agrupado.iterrows()):
-        regs: list[tuple[str, bool]] = row["ListaRegistros"]
+        if len(prev_regs) <= 4 or not curr_regs:
+            continue
+
+        prev_start = encontrar_inicio_jornada(prev_regs)
+        prev_adicionales_despues = prev_regs[prev_start + 4 :] + prev_regs_sig
+        if len(prev_adicionales_despues) % 2 != 1:
+            continue
+
+        min_primero = hora_a_minutos(curr_regs[0][0])
+        curr_start = encontrar_inicio_jornada(curr_regs) if len(curr_regs) > 4 else 0
+        tiene_par_manana = len(curr_regs) > 4 and curr_start > 0 and curr_start % 2 == 0
+        es_antes_entrada = min_primero < RANGOS_JORNADA[0][0]
+        es_sobrante_manana = (
+            len(curr_regs) > 4
+            and curr_start > 0
+            and curr_start % 2 == 1
+            and min_primero <= RANGOS_JORNADA[0][1]
+        )
+
+        if (es_antes_entrada and not tiene_par_manana) or es_sobrante_manana:
+            hora_sig, tiene_ub_sig, _ = curr_regs.pop(0)
+            prev_regs_sig.append((hora_sig, tiene_ub_sig, 1))
+
+    # Descarta días que hayan quedado sin registros tras reasignar una salida nocturna
+    agrupado_rows = [
+        r for r in agrupado_rows if r["ListaRegistros"] or r["RegistrosDiaSiguiente"]
+    ]
+    agrupado_rows.sort(key=lambda r: (r["Departamento"], r["Nombre"], r["FechaDT"]))
+
+    filas_procesadas = []
+    for row in agrupado_rows:
+        regs: list[tuple[str, bool, int]] = row["ListaRegistros"]
+        regs_sig: list[tuple[str, bool, int]] = row["RegistrosDiaSiguiente"]
         n = len(regs)
         dt = row["FechaDT"]
         dia_str = f"{DIAS_SEMANA[dt.dayofweek]} {dt.day:02d}"
 
-        entrada: tuple[str, bool] | None = None
-        inicio_comida: tuple[str, bool] | None = None
-        fin_comida: tuple[str, bool] | None = None
-        salida: tuple[str, bool] | None = None
-        adicionales: list[tuple[str, bool]] = []
+        entrada: tuple[str, bool, int] | None = None
+        inicio_comida: tuple[str, bool, int] | None = None
+        fin_comida: tuple[str, bool, int] | None = None
+        salida: tuple[str, bool, int] | None = None
+        adicionales: list[tuple[str, bool, int]] = []
         horas_laboradas = "Inválido"
 
         if n == 1:
@@ -347,23 +449,66 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
             neto = total_jornada - tiempo_comida
             horas_laboradas = minutos_a_hhmm(neto) if neto >= 0 else "Inválido"
         elif n > 4:
-            entrada, inicio_comida, fin_comida, salida = (
-                regs[0],
-                regs[1],
-                regs[2],
-                regs[3],
+            start_idx = encontrar_inicio_jornada(regs)
+            entrada, inicio_comida, fin_comida, salida = regs[start_idx : start_idx + 4]
+            adicionales_antes = regs[:start_idx]
+            adicionales_despues = regs[start_idx + 4 :] + regs_sig
+            adicionales = adicionales_antes + adicionales_despues
+
+            total_jornada = hora_a_minutos(salida[0]) - hora_a_minutos(entrada[0])
+            tiempo_comida = hora_a_minutos(fin_comida[0]) - hora_a_minutos(
+                inicio_comida[0]
             )
-            adicionales = regs[4:]
+            neto_base = total_jornada - tiempo_comida
+            extra_antes = sumar_pares_adicionales(adicionales_antes)
+            extra_despues = sumar_pares_adicionales(adicionales_despues)
+
+            if (
+                neto_base >= 0
+                and extra_antes is not None
+                and extra_despues is not None
+            ):
+                horas_laboradas = minutos_a_hhmm(
+                    neto_base + extra_antes + extra_despues
+                )
+
+        filas_procesadas.append(
+            {
+                "Departamento": row["Departamento"],
+                "Nombre": row["Nombre"],
+                "Día": dia_str,
+                "Horas Laboradas (estimado)": horas_laboradas,
+                "Entrada": entrada,
+                "Inicio Comida": inicio_comida,
+                "Fin Comida": fin_comida,
+                "Salida": salida,
+                "Adicionales": adicionales,
+            }
+        )
+
+    num_adicionales = max(
+        1, max((len(f["Adicionales"]) for f in filas_procesadas), default=0)
+    )
+
+    filas = []
+    ubicaciones_celdas: dict[tuple[int, str], bool] = {}
+
+    for row_pos, item in enumerate(filas_procesadas):
+        entrada = item["Entrada"]
+        inicio_comida = item["Inicio Comida"]
+        fin_comida = item["Fin Comida"]
+        salida = item["Salida"]
+        adicionales = item["Adicionales"]
 
         fila = {
-            "Departamento": row["Departamento"],
-            "Nombre": row["Nombre"],
-            "Día": dia_str,
-            "Horas Laboradas (estimado)": horas_laboradas,
-            "Entrada": entrada[0] if entrada else "",
-            "Inicio Comida": inicio_comida[0] if inicio_comida else "",
-            "Fin Comida": fin_comida[0] if fin_comida else "",
-            "Salida": salida[0] if salida else "",
+            "Departamento": item["Departamento"],
+            "Nombre": item["Nombre"],
+            "Día": item["Día"],
+            "Horas Laboradas (estimado)": item["Horas Laboradas (estimado)"],
+            "Entrada": formatear_registro(entrada),
+            "Inicio Comida": formatear_registro(inicio_comida),
+            "Fin Comida": formatear_registro(fin_comida),
+            "Salida": formatear_registro(salida),
         }
 
         for col_name, registro in (
@@ -380,7 +525,7 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
                 "Adicionales" if num_adicionales == 1 else f"Adicional {idx_add + 1}"
             )
             if idx_add < len(adicionales):
-                fila[col_add] = adicionales[idx_add][0]
+                fila[col_add] = formatear_registro(adicionales[idx_add])
                 ubicaciones_celdas[(row_pos, col_add)] = adicionales[idx_add][1]
             else:
                 fila[col_add] = ""
