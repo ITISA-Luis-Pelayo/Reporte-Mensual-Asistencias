@@ -61,6 +61,10 @@ def limpiar_texto(valor) -> str:
     return re.sub(r"\s+", " ", str(valor)).strip()
 
 
+def es_intendencia(departamento: str) -> bool:
+    return "INTENDENCIA" in departamento.upper()
+
+
 def tiene_ubicacion_valida(valor) -> bool:
     texto = limpiar_texto(valor)
     return bool(texto) and texto not in {"--", "-"}
@@ -182,30 +186,42 @@ def distancia_a_rango(minutos: int, rango: tuple[int, int]) -> int:
     return 0
 
 
-def encontrar_inicio_jornada(regs: list[tuple[str, bool, int]]) -> int:
+def encontrar_indices_jornada(
+    regs: list[tuple[str, bool, int]],
+) -> tuple[int, int, int, int]:
     """
-    Cuando hay más de 4 registros en un día, identifica el índice donde inicia
-    el bloque de 4 registros habituales (Entrada, Inicio Comida, Fin Comida, Salida)
-    según RANGOS_JORNADA.
+    Cuando hay más de 4 registros en un día, selecciona la subsecuencia ordenada
+    de 4 índices (Entrada, Inicio Comida, Fin Comida, Salida) que mejor encaja
+    con RANGOS_JORNADA, permitiendo registros adicionales intercalados.
     """
-    mejor_idx = 0
-    mejor_puntaje: tuple[int, int, int] | None = None
+    n = len(regs)
+    minutos = [hora_a_minutos(r[0]) for r in regs]
 
-    for i in range(len(regs) - 3):
-        ventana = regs[i : i + 4]
-        coincidencias = 0
-        distancia_total = 0
-        for reg, rango in zip(ventana, RANGOS_JORNADA):
-            dist = distancia_a_rango(hora_a_minutos(reg[0]), rango)
-            if dist == 0:
-                coincidencias += 1
-            distancia_total += dist
-        puntaje = (-coincidencias, distancia_total, i)
-        if mejor_puntaje is None or puntaje < mejor_puntaje:
-            mejor_puntaje = puntaje
-            mejor_idx = i
+    mejor: list[tuple[int, int, tuple[int, ...]] | None] = [None] * 4
 
-    return mejor_idx
+    for idx in range(n):
+        for s in range(3, -1, -1):
+            dist = distancia_a_rango(minutos[idx], RANGOS_JORNADA[s])
+            coinc = 1 if dist == 0 else 0
+
+            if s == 0:
+                candidato = (-coinc, dist, (idx,))
+            else:
+                prev = mejor[s - 1]
+                if prev is None:
+                    continue
+                candidato = (
+                    prev[0] - coinc,
+                    prev[1] + dist,
+                    prev[2] + (idx,),
+                )
+
+            if mejor[s] is None or candidato < mejor[s]:
+                mejor[s] = candidato
+
+    assert mejor[3] is not None
+    i0, i1, i2, i3 = mejor[3][2]
+    return i0, i1, i2, i3
 
 
 def sumar_pares_adicionales(registros: list[tuple[str, bool, int]]) -> int | None:
@@ -347,7 +363,10 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
         for hora, tiene_ub in zip(grupo["Hora"], grupo["TieneUbicacion"]):
             if hora is not None:
                 por_hora[hora] = por_hora.get(hora, False) or bool(tiene_ub)
-        return [(hora, tiene_ub, 0) for hora, tiene_ub in sorted(por_hora.items(), key=lambda x: x[0])]
+        return [
+            (hora, tiene_ub, 0)
+            for hora, tiene_ub in sorted(por_hora.items(), key=lambda x: x[0])
+        ]
 
     agrupado_rows = []
     for (emp_id, fecha_dt), grupo in df.groupby(["ID", "FechaDT"], sort=False):
@@ -372,6 +391,10 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
             continue
         if (curr_row["FechaDT"] - prev_row["FechaDT"]).days != 1:
             continue
+        if es_intendencia(prev_row["Departamento"]) or es_intendencia(
+            curr_row["Departamento"]
+        ):
+            continue
 
         prev_regs: list[tuple[str, bool, int]] = prev_row["ListaRegistros"]
         prev_regs_sig: list[tuple[str, bool, int]] = prev_row["RegistrosDiaSiguiente"]
@@ -380,19 +403,19 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
         if len(prev_regs) <= 4 or not curr_regs:
             continue
 
-        prev_start = encontrar_inicio_jornada(prev_regs)
-        prev_adicionales_despues = prev_regs[prev_start + 4 :] + prev_regs_sig
+        _, _, _, prev_i3 = encontrar_indices_jornada(prev_regs)
+        prev_adicionales_despues = prev_regs[prev_i3 + 1 :] + prev_regs_sig
         if len(prev_adicionales_despues) % 2 != 1:
             continue
 
         min_primero = hora_a_minutos(curr_regs[0][0])
-        curr_start = encontrar_inicio_jornada(curr_regs) if len(curr_regs) > 4 else 0
-        tiene_par_manana = len(curr_regs) > 4 and curr_start > 0 and curr_start % 2 == 0
+        curr_i0 = encontrar_indices_jornada(curr_regs)[0] if len(curr_regs) > 4 else 0
+        tiene_par_manana = len(curr_regs) > 4 and curr_i0 > 0 and curr_i0 % 2 == 0
         es_antes_entrada = min_primero < RANGOS_JORNADA[0][0]
         es_sobrante_manana = (
             len(curr_regs) > 4
-            and curr_start > 0
-            and curr_start % 2 == 1
+            and curr_i0 > 0
+            and curr_i0 % 2 == 1
             and min_primero <= RANGOS_JORNADA[0][1]
         )
 
@@ -449,28 +472,48 @@ def procesar_csv(contenido_bytes: bytes) -> tuple[pd.DataFrame, bytes, str, str]
             neto = total_jornada - tiempo_comida
             horas_laboradas = minutos_a_hhmm(neto) if neto >= 0 else "Inválido"
         elif n > 4:
-            start_idx = encontrar_inicio_jornada(regs)
-            entrada, inicio_comida, fin_comida, salida = regs[start_idx : start_idx + 4]
-            adicionales_antes = regs[:start_idx]
-            adicionales_despues = regs[start_idx + 4 :] + regs_sig
-            adicionales = adicionales_antes + adicionales_despues
-
-            total_jornada = hora_a_minutos(salida[0]) - hora_a_minutos(entrada[0])
-            tiempo_comida = hora_a_minutos(fin_comida[0]) - hora_a_minutos(
-                inicio_comida[0]
-            )
-            neto_base = total_jornada - tiempo_comida
-            extra_antes = sumar_pares_adicionales(adicionales_antes)
-            extra_despues = sumar_pares_adicionales(adicionales_despues)
-
-            if (
-                neto_base >= 0
-                and extra_antes is not None
-                and extra_despues is not None
-            ):
-                horas_laboradas = minutos_a_hhmm(
-                    neto_base + extra_antes + extra_despues
+            if es_intendencia(row["Departamento"]):
+                entrada, inicio_comida, fin_comida, salida = (
+                    regs[0],
+                    regs[1],
+                    regs[2],
+                    regs[3],
                 )
+                adicionales = regs[4:]
+            else:
+                i0, i1, i2, i3 = encontrar_indices_jornada(regs)
+                entrada, inicio_comida, fin_comida, salida = (
+                    regs[i0],
+                    regs[i1],
+                    regs[i2],
+                    regs[i3],
+                )
+                adicionales_antes = regs[:i0]
+                adicionales_en_medio = [
+                    regs[k] for k in range(i0 + 1, i3) if k not in (i1, i2)
+                ]
+                adicionales_despues = regs[i3 + 1 :] + regs_sig
+                adicionales = (
+                    adicionales_antes + adicionales_en_medio + adicionales_despues
+                )
+
+                total_jornada = hora_a_minutos(salida[0]) - hora_a_minutos(entrada[0])
+                tiempo_comida = hora_a_minutos(fin_comida[0]) - hora_a_minutos(
+                    inicio_comida[0]
+                )
+                neto_base = total_jornada - tiempo_comida
+                extra_antes = sumar_pares_adicionales(adicionales_antes)
+                extra_despues = sumar_pares_adicionales(adicionales_despues)
+
+                if (
+                    not adicionales_en_medio
+                    and neto_base >= 0
+                    and extra_antes is not None
+                    and extra_despues is not None
+                ):
+                    horas_laboradas = minutos_a_hhmm(
+                        neto_base + extra_antes + extra_despues
+                    )
 
         filas_procesadas.append(
             {
